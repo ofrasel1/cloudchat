@@ -1,1 +1,28 @@
-
+{
+  "name": "cloudchat",
+  "main": "worker.js",
+  "compatibility_date": "2024-09-23",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cloudchat-db",
+      "database_id": "23fc68a3-6a39-4161-9e5d-3d861033efe1"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HUB",
+        "class_name": "ChatHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_classes": [
+        "ChatHub"
+      ]
+    }
+  ]
+}
