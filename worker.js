@@ -2,73 +2,10 @@ export class ChatHub {
   constructor(state, env) {
     this.state = state;
     this.sessions = new Map();
-    this.pollQueue = new Map();
-    this.lastSeen = new Map();
-  }
-
-  enqueuePoll(username, payload) {
-    if (!this.pollQueue.has(username)) {
-      this.pollQueue.set(username, []);
-    }
-    const list = this.pollQueue.get(username);
-    list.push(payload);
-    if (list.length > 30) list.shift();
-  }
-
-  getOnlineList() {
-    const now = Date.now();
-    const active = new Set(this.sessions.keys());
-    for (const [user, ts] of this.lastSeen.entries()) {
-      if (now - ts < 15000) {
-        active.add(user);
-      } else {
-        this.lastSeen.delete(user);
-      }
-    }
-    return Array.from(active);
-  }
-
-  deliverTo(target, payload) {
-    const targetWs = this.sessions.get(target);
-    if (targetWs) {
-      try {
-        targetWs.send(JSON.stringify(payload));
-        return;
-      } catch (e) {}
-    }
-    this.enqueuePoll(target, payload);
   }
 
   async fetch(request) {
     const url = new URL(request.url);
-
-    // HTTP Polling Send Endpoint (for Opera Mini / GDL Go 4G)
-    if (url.pathname === "/hub/send" && request.method === "POST") {
-      const data = await request.json();
-      if (data.from) this.lastSeen.set(data.from, Date.now());
-      if (data.to) {
-        this.deliverTo(data.to, data);
-      }
-      return new Response(JSON.stringify({ success: true }), {
-        headers: { "Content-Type": "application/json" }
-      });
-    }
-
-    // HTTP Polling Receive Endpoint (for Opera Mini / GDL Go 4G)
-    if (url.pathname === "/hub/poll") {
-      const user = url.searchParams.get("user");
-      if (user) this.lastSeen.set(user, Date.now());
-      const msgs = this.pollQueue.get(user) || [];
-      this.pollQueue.set(user, []);
-      return new Response(JSON.stringify({
-        messages: msgs,
-        online: this.getOnlineList()
-      }), {
-        headers: { "Content-Type": "application/json" }
-      });
-    }
-
-    // Standard WebSocket Upgrade (for Android & KaiOS)
     const user = url.searchParams.get("user");
     if (!user) return new Response("User required", { status: 400 });
 
@@ -84,7 +21,10 @@ export class ChatHub {
         const data = JSON.parse(event.data);
         data.from = user;
         if (data.to) {
-          this.deliverTo(data.to, data);
+          const targetWs = this.sessions.get(data.to);
+          if (targetWs) {
+            targetWs.send(JSON.stringify(data));
+          }
         }
       } catch (err) {}
     });
@@ -98,7 +38,7 @@ export class ChatHub {
   }
 
   broadcastOnline() {
-    const users = this.getOnlineList();
+    const users = Array.from(this.sessions.keys());
     const msg = JSON.stringify({ type: "online_users", users });
     for (const ws of this.sessions.values()) {
       try { ws.send(msg); } catch (e) {}
@@ -119,53 +59,109 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    if (request.headers.get("Upgrade") === "websocket" || url.pathname === "/api/send" || url.pathname === "/api/poll") {
-      const id = env.CHAT_HUB.idFromName("global-hub");
-      const hub = env.CHAT_HUB.get(id);
-      if (url.pathname === "/api/send") {
-        const body = await request.text();
-        const res = await hub.fetch(new Request("https://hub/hub/send", { method: "POST", body }));
-        return new Response(await res.text(), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    try {
+      // 1. WebSocket connection (Safe binding lookup)
+      if (request.headers.get("Upgrade") === "websocket") {
+        const hubBinding = env.CHAT_HUB || env.ChatHub || env.HUB;
+        if (!hubBinding) {
+          return new Response("WebSocket binding missing", { status: 500, headers: corsHeaders });
+        }
+        const id = hubBinding.idFromName("global-hub");
+        return hubBinding.get(id).fetch(request);
       }
-      if (url.pathname === "/api/poll") {
-        const user = url.searchParams.get("user") || "";
-        const res = await hub.fetch(new Request("https://hub/hub/poll?user=" + encodeURIComponent(user)));
-        return new Response(await res.text(), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
-      }
-      return hub.fetch(request);
-    }
 
-    if (url.pathname === "/api/register" && request.method === "POST") {
-      try {
-        const { username, password, displayName } = await request.json();
+      // 2. HTTP Signal & Message Send (Supports Chat, Files, and WebRTC Call Signals)
+      if (url.pathname === "/api/send" && request.method === "POST") {
+        const data = await request.json();
         await env.DB.prepare(
-          "INSERT INTO users (username, password, display_name) VALUES (?, ?, ?)"
-        ).bind(username.trim(), password, displayName || username).run();
+          "CREATE TABLE IF NOT EXISTS poll_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, to_user TEXT, payload TEXT, created_at INTEGER)"
+        ).run();
+
+        if (data.to) {
+          await env.DB.prepare(
+            "INSERT INTO poll_msgs (to_user, payload, created_at) VALUES (?, ?, ?)"
+          ).bind(data.to, JSON.stringify(data), Date.now()).run();
+        }
         return Response.json({ success: true }, { headers: corsHeaders });
-      } catch (e) {
-        return Response.json({ success: false, error: "Username already exists!" }, { status: 400, headers: corsHeaders });
       }
-    }
 
-    if (url.pathname === "/api/login" && request.method === "POST") {
-      const { username, password } = await request.json();
-      const user = await env.DB.prepare(
-        "SELECT username, display_name FROM users WHERE username = ? AND password = ?"
-      ).bind(username.trim(), password).first();
+      // 3. HTTP Polling Receive (Fast 1.5s sync)
+      if (url.pathname === "/api/poll") {
+        const user = (url.searchParams.get("user") || "").trim();
+        await env.DB.prepare(
+          "CREATE TABLE IF NOT EXISTS poll_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, to_user TEXT, payload TEXT, created_at INTEGER)"
+        ).run();
+        await env.DB.prepare(
+          "CREATE TABLE IF NOT EXISTS active_users (username TEXT PRIMARY KEY, last_seen INTEGER)"
+        ).run();
 
-      if (!user) {
-        return Response.json({ success: false, error: "Invalid credentials" }, { status: 401, headers: corsHeaders });
+        const now = Date.now();
+        if (user) {
+          await env.DB.prepare(
+            "INSERT OR REPLACE INTO active_users (username, last_seen) VALUES (?, ?)"
+          ).bind(user, now).run();
+        }
+
+        const { results } = await env.DB.prepare(
+          "SELECT id, payload FROM poll_msgs WHERE to_user = ? ORDER BY id ASC LIMIT 30"
+        ).bind(user).all();
+
+        const msgs = [];
+        if (results && results.length > 0) {
+          const maxId = results[results.length - 1].id;
+          for (const row of results) {
+            try { msgs.push(JSON.parse(row.payload)); } catch (e) {}
+          }
+          await env.DB.prepare(
+            "DELETE FROM poll_msgs WHERE to_user = ? AND id <= ?"
+          ).bind(user, maxId).run();
+        }
+
+        const onlineRes = await env.DB.prepare(
+          "SELECT username FROM active_users WHERE last_seen > ?"
+        ).bind(now - 20000).all();
+        const onlineList = (onlineRes.results || []).map(r => r.username);
+
+        return Response.json({ messages: msgs, online: onlineList }, { headers: corsHeaders });
       }
-      return Response.json({ success: true, user }, { headers: corsHeaders });
-    }
 
-    if (url.pathname === "/api/users" && request.method === "GET") {
-      const { results } = await env.DB.prepare(
-        "SELECT username, display_name FROM users ORDER BY display_name ASC"
-      ).all();
-      return Response.json({ users: results }, { headers: corsHeaders });
-    }
+      // 4. Register
+      if (url.pathname === "/api/register" && request.method === "POST") {
+        try {
+          const { username, password, displayName } = await request.json();
+          await env.DB.prepare(
+            "INSERT INTO users (username, password, display_name) VALUES (?, ?, ?)"
+          ).bind(username.trim(), password, displayName || username).run();
+          return Response.json({ success: true }, { headers: corsHeaders });
+        } catch (e) {
+          return Response.json({ success: false, error: "Username already exists!" }, { status: 400, headers: corsHeaders });
+        }
+      }
 
-    return new Response("AirCall Worker Running", { headers: corsHeaders });
+      // 5. Login
+      if (url.pathname === "/api/login" && request.method === "POST") {
+        const { username, password } = await request.json();
+        const user = await env.DB.prepare(
+          "SELECT username, display_name FROM users WHERE username = ? AND password = ?"
+        ).bind(username.trim(), password).first();
+
+        if (!user) {
+          return Response.json({ success: false, error: "Invalid credentials" }, { status: 401, headers: corsHeaders });
+        }
+        return Response.json({ success: true, user }, { headers: corsHeaders });
+      }
+
+      // 6. Users List
+      if (url.pathname === "/api/users" && request.method === "GET") {
+        const { results } = await env.DB.prepare(
+          "SELECT username, display_name FROM users ORDER BY display_name ASC"
+        ).all();
+        return Response.json({ users: results }, { headers: corsHeaders });
+      }
+
+      return new Response("AirCall Worker Running", { headers: corsHeaders });
+    } catch (err) {
+      return Response.json({ error: err.message }, { status: 500, headers: corsHeaders });
+    }
   }
 };
